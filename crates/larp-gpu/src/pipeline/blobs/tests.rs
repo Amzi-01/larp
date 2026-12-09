@@ -669,6 +669,35 @@ fn budget_has_room_tracks_limit_and_recovery() {
 }
 
 #[test]
+fn wait_for_room_is_bounded_and_wakes_on_release() {
+    let budget = Arc::new(QueueBudget::new(1024));
+    // Room already: no wait.
+    let began = Instant::now();
+    assert!(budget.wait_for_room(Duration::from_secs(5)));
+    assert!(began.elapsed() < Duration::from_secs(1));
+
+    // Full and nothing released: gives up after the bound.
+    assert!(budget.try_acquire(1024));
+    let began = Instant::now();
+    assert!(!budget.wait_for_room(Duration::from_millis(30)));
+    assert!(began.elapsed() >= Duration::from_millis(25));
+
+    // Full, then the writer releases: wakes well before the bound.
+    let releaser = {
+        let budget = Arc::clone(&budget);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            budget.release(512);
+        })
+    };
+    let began = Instant::now();
+    assert!(budget.wait_for_room(Duration::from_secs(10)));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    releaser.join().unwrap();
+    assert_eq!(budget.used(), 512);
+}
+
+#[test]
 fn dropped_counter_increments_on_saturation_and_appears_in_counts_log() {
     let _serial = dropped_serial();
     let scratch = Scratch::new();

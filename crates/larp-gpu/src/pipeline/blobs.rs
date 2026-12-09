@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -809,11 +809,14 @@ const MAX_QUEUE_BYTES: usize = 64 << 20;
 struct QueueBudget {
     limit: usize,
     used: Mutex<usize>,
+    /// Signalled whenever queued bytes are released ([`Self::release`]), so
+    /// [`Self::wait_for_room`] wakes as soon as the writer frees room.
+    freed: Condvar,
 }
 
 impl QueueBudget {
     const fn new(limit: usize) -> Self {
-        Self { limit, used: Mutex::new(0) }
+        Self { limit, used: Mutex::new(0), freed: Condvar::new() }
     }
 
     /// Reserves `bytes` without blocking if queued writes remain within `limit`.
@@ -836,10 +839,24 @@ impl QueueBudget {
     fn release(&self, bytes: usize) {
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         *used = used.saturating_sub(bytes);
+        drop(used);
+        self.freed.notify_all();
     }
 
     fn has_room(&self) -> bool {
         *self.used.lock().unwrap_or_else(|e| e.into_inner()) < self.limit
+    }
+
+    /// Whether there is room, waiting at most `timeout` for a release to
+    /// make some. Holds only this budget's lock while waiting (never the
+    /// store's `pending`), so the writer can always release.
+    fn wait_for_room(&self, timeout: Duration) -> bool {
+        let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let (used, _) = self
+            .freed
+            .wait_timeout_while(used, timeout, |used| *used >= self.limit)
+            .unwrap_or_else(|e| e.into_inner());
+        *used < self.limit
     }
 
     #[cfg(test)]
@@ -903,6 +920,12 @@ static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
 /// 64 MiB limit (`MAX_QUEUE_BYTES`).
 pub(super) fn budget_has_room() -> bool {
     WRITER_BUDGET.has_room()
+}
+
+/// [`budget_has_room`], waiting at most `timeout` for the writer to free
+/// room (woken by each release, not polled).
+pub(super) fn budget_room_within(timeout: Duration) -> bool {
+    WRITER_BUDGET.wait_for_room(timeout)
 }
 
 /// What the writer is given.
