@@ -1,6 +1,7 @@
 # Builds larp's achievements list (crates/larp-hle/src/achievements.rs) from your own copy of
 # the title's trophy set: a folder holding tropconf.json, tropmeta_<language>.json and
-# tropNNNN.png. The source folder is only read.
+# tropNNNN.png. The source folder is only read. Windows only: the icons are converted with
+# System.Drawing (see docs/achievements.md for Linux / Proton).
 #
 #   pwsh tools\achievements-pack\make-pack.ps1 -Source <trophy folder> -Out <larp folder>\achievements
 #

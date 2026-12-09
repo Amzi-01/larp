@@ -94,9 +94,11 @@ static PROGRESS: Mutex<Option<HashMap<u32, Got>>> = Mutex::new(None);
 static BOARD_OPEN: AtomicBool = AtomicBool::new(false);
 static EVENTS: Mutex<Option<Sender<(i32, u32)>>> = Mutex::new(None);
 
-/// Whether the user has built an achievements list (see the module).
-fn enabled() -> bool {
-    pack_dir().is_some()
+/// Whether the user has built an achievements list (see the module). Looked at once: without
+/// one, nothing is hooked and F5 keeps its old use (force on-foot mode, `mouse.rs`).
+pub(crate) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| pack_dir().is_some())
 }
 
 /// The list's folder: `achievements` beside larp's `bin` (or inside it).
@@ -227,6 +229,9 @@ fn supported(blake3_hex: &str) -> bool {
 }
 
 /// At the award routine's entry: `r8d` the achievement, `r9d` the percent.
+///
+/// # Safety
+/// Called only by the `callhook` thunk, with `regs` its saved registers on its stack.
 unsafe extern "C" fn award_entered(regs: *mut Regs) {
     // SAFETY: the thunk's saved registers.
     let r = unsafe { &*regs };
@@ -355,6 +360,7 @@ fn chime() -> &'static [u8] {
     })
 }
 
+// SAFETY (declaration): `PlaySoundW`'s signature as in Windows' `mmsystem.h`.
 #[link(name = "winmm")]
 unsafe extern "system" {
     fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
