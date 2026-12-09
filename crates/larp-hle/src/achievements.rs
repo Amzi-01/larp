@@ -4,7 +4,8 @@
 //! The list (names, descriptions, grades, icons) is not part of larp: users build it from their
 //! own copy of the title's trophy set with `tools/achievements-pack/make-pack.ps1`, into
 //! `achievements\` beside `bin\` (`achievements.tsv` and `icons\tropNNNN.rgba`, 128 x 128
-//! straight RGBA). Without that folder nothing here runs and no hook is placed.
+//! straight RGBA; optionally `sound.wav`, played in place of the built-in chime). Without that
+//! folder nothing here runs and no hook is placed.
 //!
 //! The title awards an achievement through its award routine (build 1.0.2.1: RVA 0x3db9950,
 //! `(status, local gamer, achievement id, percent)`), which then asks Xbox Live to record it;
@@ -337,12 +338,36 @@ unsafe extern "system" {
     fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
 }
 
+/// Whether `bytes` look like a WAV file small enough to keep in memory.
+fn is_wav(bytes: &[u8]) -> bool {
+    bytes.len() > 44 && bytes.len() <= 32 << 20 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+}
+
+/// The notice's sound: the user's own `achievements\sound.wav` if there is one, else the chime.
+fn sound() -> &'static [u8] {
+    static SOUND: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    SOUND
+        .get_or_init(|| {
+            let path = pack()?.dir.join("sound.wav");
+            let bytes = std::fs::read(&path).ok()?;
+            if is_wav(&bytes) {
+                tracing::info!(path = %path.display(), "achievements: the user's sound is used");
+                Some(bytes)
+            } else {
+                tracing::warn!(path = %path.display(), "achievements: sound.wav is not a WAV file; the chime is used");
+                None
+            }
+        })
+        .as_deref()
+        .unwrap_or_else(chime)
+}
+
 fn play_chime() {
     const SND_ASYNC: u32 = 0x0001;
     const SND_NODEFAULT: u32 = 0x0002;
     const SND_MEMORY: u32 = 0x0004;
     // SAFETY: a WAV in memory that lives as long as the process.
-    unsafe { PlaySoundW(chime().as_ptr().cast(), 0, SND_ASYNC | SND_NODEFAULT | SND_MEMORY) };
+    unsafe { PlaySoundW(sound().as_ptr().cast(), 0, SND_ASYNC | SND_NODEFAULT | SND_MEMORY) };
 }
 
 // ---- Drawing ----
@@ -620,6 +645,13 @@ mod tests {
     fn dates_are_civil() {
         assert_eq!(super::date(0), "1 Jan 1970");
         assert_eq!(super::date(1_796_774_400), "9 Dec 2026");
+    }
+
+    #[test]
+    fn only_wav_files_replace_the_chime() {
+        assert!(super::is_wav(super::chime()));
+        assert!(!super::is_wav(b"ID3 not a wav at all, an mp3 header and some padding bytes"));
+        assert!(!super::is_wav(b"RIFF"));
     }
 
     #[test]
