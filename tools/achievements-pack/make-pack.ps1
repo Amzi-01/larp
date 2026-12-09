@@ -5,14 +5,16 @@
 #   pwsh tools\achievements-pack\make-pack.ps1 -Source <trophy folder> -Out <larp folder>\achievements
 #
 # Writes <Out>\achievements.tsv (id, grade, hidden, target, progressive, name, detail) and
-# <Out>\icons\tropNNNN.rgba (Size x Size straight RGBA, rows top to bottom). larp keeps what
+# <Out>\icons\tropNNNN.rgba (128 x 128 straight RGBA, rows top to bottom, NNNN the id padded
+# to four digits). larp keeps what
 # has been unlocked in <Out>\progress.txt, which this script never touches.
 param(
     [Parameter(Mandatory = $true)][string]$Source,
     [Parameter(Mandatory = $true)][string]$Out,
-    [string]$Language = 'en-US',
-    [int]$Size = 128
+    [string]$Language = 'en-US'
 )
+# The icon side larp reads (achievements.rs, Pack::side).
+$Size = 128
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 New-Item -ItemType Directory -Force (Join-Path $Out 'icons') | Out-Null
@@ -32,7 +34,7 @@ foreach ($t in $conf.trophies) {
     $target = if ($u) { $u.targetValue } else { 1 }
     $progressive = if ($u -and $u.progressive) { 1 } else { 0 }
     $m = $text[$t.id]
-    $lines += "$([int]$t.id)`t$($t.grade)`t$([int][bool]$t.hidden)`t$target`t$progressive`t$(Clean $m.name)`t$(Clean $m.detail)"
+    $lines += "$([int]$t.id)`t$(([string]$t.grade).Trim().Substring(0, 1).ToUpperInvariant())`t$([int][bool]$t.hidden)`t$target`t$progressive`t$(Clean $m.name)`t$(Clean $m.detail)"
 }
 [IO.File]::WriteAllText((Join-Path $Out 'achievements.tsv'), ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
 
@@ -59,7 +61,11 @@ function Convert-Icon([string]$png, [string]$rgba) {
 }
 
 foreach ($t in $conf.trophies) {
-    Convert-Icon (Join-Path $Source "trop$($t.id).png") (Join-Path $Out ('icons\trop{0}.rgba' -f $t.id))
+    # The id may be "0001" or 1 in tropconf.json; larp reads icons\tropNNNN.rgba either way.
+    $nnnn = ([int]$t.id).ToString('D4')
+    $png = Join-Path $Source "trop$nnnn.png"
+    if (-not (Test-Path $png)) { $png = Join-Path $Source "trop$($t.id).png" }
+    Convert-Icon $png (Join-Path $Out "icons\trop$nnnn.rgba")
 }
 $icon0 = Get-ChildItem $Source -Filter 'icon0*.png' | Select-Object -First 1
 if ($icon0) { Convert-Icon $icon0.FullName (Join-Path $Out 'icons\game.rgba') }

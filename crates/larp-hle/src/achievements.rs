@@ -119,7 +119,7 @@ fn load_pack() -> Option<Pack> {
         let Ok(id) = f[0].trim().parse::<u32>() else { continue };
         list.push(Achievement {
             id,
-            grade: f[1].chars().next().unwrap_or('B'),
+            grade: grade_of(f[1]),
             hidden: f[2] == "1",
             progressive: f[4] == "1",
             name: f[5].to_owned(),
@@ -131,6 +131,11 @@ fn load_pack() -> Option<Pack> {
     tracing::info!(count = list.len(), dir = %dir.display(), "achievements: list loaded");
     let game_icon = icon("game.rgba").unwrap_or_default();
     (!list.is_empty()).then(|| Pack { list, side, game_icon, dir })
+}
+
+/// A grade column's letter (`P`, `G`, `S` or `B`), whatever its case or length (`silver` is `S`).
+fn grade_of(field: &str) -> char {
+    field.trim().chars().next().map_or('B', |c| c.to_ascii_uppercase())
 }
 
 fn pack() -> Option<&'static Pack> {
@@ -641,6 +646,13 @@ fn paint_board(w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grades_ignore_case_and_length() {
+        for (field, want) in [("P", 'P'), ("p", 'P'), ("platinum", 'P'), ("silver", 'S'), (" G", 'G'), ("", 'B')] {
+            assert_eq!(super::grade_of(field), want, "{field:?}");
+        }
+    }
+
     #[test]
     fn dates_are_civil() {
         assert_eq!(super::date(0), "1 Jan 1970");
