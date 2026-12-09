@@ -429,6 +429,13 @@ impl Regions {
         Some(slot.1)
     }
 
+    /// Slots holding a region with answers left: the regions the thread
+    /// remembers at once (diagnostics).
+    #[cfg(any(feature = "diagnostics", test))]
+    fn live(&self) -> usize {
+        self.slots.iter().filter(|s| s.2 > 0).count()
+    }
+
     fn remember(&mut self, start: u64, end: u64) {
         let i = self
             .slots
@@ -607,6 +614,56 @@ static QUERIES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
+/// How [`DecodedCache`] served the exceptions [`emulate`] handled, what
+/// `emulate` cost end to end per kind of lookup, and how many writable
+/// regions one thread remembered at once (diagnostics build only), reported
+/// with the `console instructions` line.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod cache_stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
+
+    /// Found in the cache, signature matched.
+    pub(super) const HIT: usize = 0;
+    /// Decoded, then cached.
+    pub(super) const MISS: usize = 1;
+    /// Decoded, not cacheable (`clzero`, `clwb`, replaced, short).
+    pub(super) const UNCACHEABLE: usize = 2;
+
+    static COUNT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static NANOS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    /// Most [`super::Regions`] slots one thread held live at once.
+    pub(super) static REGIONS_PEAK: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn record(kind: usize, took: Duration) {
+        if let (Some(count), Some(nanos)) = (COUNT.get(kind), NANOS.get(kind)) {
+            count.fetch_add(1, Relaxed);
+            nanos.fetch_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX), Relaxed);
+        }
+    }
+
+    pub(super) fn report() {
+        let read = |kind: usize| {
+            let count = COUNT.get(kind).map_or(0, |c| c.load(Relaxed));
+            let nanos = NANOS.get(kind).map_or(0, |n| n.load(Relaxed));
+            (count, nanos.checked_div(count).unwrap_or(0))
+        };
+        let (hits, hit_ns) = read(HIT);
+        let (misses, miss_ns) = read(MISS);
+        let (uncacheable, uncacheable_ns) = read(UNCACHEABLE);
+        tracing::debug!(
+            hits,
+            misses,
+            uncacheable,
+            hit_ns,
+            miss_ns,
+            uncacheable_ns,
+            regions_peak = REGIONS_PEAK.load(Relaxed),
+            "console instruction cache"
+        );
+    }
+}
+
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -624,6 +681,8 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 /// `ctx` is the faulting thread's context, from the exception being dispatched.
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     let rip = ctx.Rip;
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
@@ -674,11 +733,21 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             decoded
         }
     };
+    #[cfg(feature = "diagnostics")]
+    let lookup = if cached.is_some() {
+        cache_stats::HIT
+    } else if DecodedCache::is_cacheable(decoded) {
+        cache_stats::MISS
+    } else {
+        cache_stats::UNCACHEABLE
+    };
     let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
+    #[cfg(feature = "diagnostics")]
+    cache_stats::record(lookup, started.elapsed());
     let (name, bit) = op.kind();
     if LOGGED.load(Relaxed) & bit == 0 && LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
@@ -694,6 +763,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
         );
+        #[cfg(feature = "diagnostics")]
+        cache_stats::report();
     }
     -1
 }
@@ -900,6 +971,8 @@ fn writable_end(at: u64) -> Option<u64> {
     let _ = REGIONS.try_with(|r| {
         if let Ok(mut regions) = r.try_borrow_mut() {
             regions.remember(start, end);
+            #[cfg(feature = "diagnostics")]
+            cache_stats::REGIONS_PEAK.fetch_max(regions.live() as u64, Relaxed);
         }
     });
     Some(end)
@@ -1126,7 +1199,10 @@ mod tests {
             let rip = rip_at(i);
             cache.insert(rip, &RDPRU, classify(&RDPRU, rip));
         }
-        assert_eq!(cache.lookup(rip_at(0), &RDPRU), Some(classify(&RDPRU, rip_at(0))));
+        assert_eq!(
+            cache.lookup(rip_at(0), &RDPRU),
+            Some(classify(&RDPRU, rip_at(0)))
+        );
 
         // Updating an existing slot must keep all 16 entries and preserve FIFO eviction order.
         let updated_rip = rip_at(5);
@@ -1147,7 +1223,10 @@ mod tests {
         cache.insert(rip16, &RDPRU, d16);
         assert_eq!(cache.lookup(rip16, &RDPRU), Some(d16));
         assert_eq!(cache.lookup(rip_at(0), &RDPRU), None);
-        assert_eq!(cache.lookup(rip_at(1), &RDPRU), Some(classify(&RDPRU, rip_at(1))));
+        assert_eq!(
+            cache.lookup(rip_at(1), &RDPRU),
+            Some(classify(&RDPRU, rip_at(1)))
+        );
 
         let rip17 = rip_at(DECODED_SLOTS + 1);
         let d17 = classify(&RDPRU, rip17);
@@ -1188,342 +1267,11 @@ mod tests {
         for i in 0..REGION_SLOTS {
             let start = 0x1_0000_0000 + (i as u64) * 0x10_0000;
             regions.remember(start, start + 0x2000);
+            assert_eq!(regions.live(), i + 1);
         }
         for i in 0..REGION_SLOTS {
             let start = 0x1_0000_0000 + (i as u64) * 0x10_0000;
             assert_eq!(regions.find(start + 0x100), Some(start + 0x2000));
         }
-    }
-
-    #[test]
-    #[ignore = "isolated synthetic console_insn A/B benchmark; run in --release -- --ignored --nocapture"]
-    fn bench_decoded_cache_ab_isolated() {
-        use std::cell::{Cell, RefCell};
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        #[derive(Clone, Copy)]
-        struct BaseRegions4 {
-            slots: [(u64, u64, u32); 4],
-            next: usize,
-        }
-        impl BaseRegions4 {
-            const EMPTY: Self = Self {
-                slots: [(0, 0, 0); 4],
-                next: 0,
-            };
-            fn find(&mut self, at: u64) -> Option<u64> {
-                let slot = self
-                    .slots
-                    .iter_mut()
-                    .find(|(start, end, uses)| *uses > 0 && *start <= at && at < *end)?;
-                slot.2 -= 1;
-                Some(slot.1)
-            }
-            fn remember(&mut self, start: u64, end: u64) {
-                let i = self
-                    .slots
-                    .iter()
-                    .position(|s| s.2 == 0)
-                    .unwrap_or(self.next % 4);
-                self.slots[i] = (start, end, REGION_USES);
-                self.next = (i + 1) % 4;
-            }
-        }
-
-        fn make_window(seq: &[u8]) -> [u8; WINDOW] {
-            let mut buf = [0x90u8; WINDOW];
-            buf[..seq.len()].copy_from_slice(seq);
-            buf
-        }
-
-        fn pct(sorted: &[f64], p: usize) -> f64 {
-            let idx = ((sorted.len() - 1) * p) / 100;
-            sorted[idx]
-        }
-
-        fn run_ab(
-            name: &str,
-            rounds: usize,
-            ops_per_round: usize,
-            mut base_round: impl FnMut(),
-            mut head_round: impl FnMut(),
-        ) {
-            for _ in 0..10 {
-                base_round();
-                head_round();
-            }
-            let mut base_samples = Vec::with_capacity(rounds);
-            let mut head_samples = Vec::with_capacity(rounds);
-            for r in 0..rounds {
-                if r % 2 == 0 {
-                    let t0 = Instant::now();
-                    base_round();
-                    base_samples.push(t0.elapsed().as_nanos() as f64 / ops_per_round as f64);
-                    let t1 = Instant::now();
-                    head_round();
-                    head_samples.push(t1.elapsed().as_nanos() as f64 / ops_per_round as f64);
-                } else {
-                    let t1 = Instant::now();
-                    head_round();
-                    head_samples.push(t1.elapsed().as_nanos() as f64 / ops_per_round as f64);
-                    let t0 = Instant::now();
-                    base_round();
-                    base_samples.push(t0.elapsed().as_nanos() as f64 / ops_per_round as f64);
-                }
-            }
-            base_samples.sort_by(f64::total_cmp);
-            head_samples.sort_by(f64::total_cmp);
-            let b50 = pct(&base_samples, 50);
-            let b95 = pct(&base_samples, 95);
-            let b99 = pct(&base_samples, 99);
-            let h50 = pct(&head_samples, 50);
-            let h95 = pct(&head_samples, 95);
-            let h99 = pct(&head_samples, 99);
-            println!(
-                "{name}: base p50={b50:.2} p95={b95:.2} p99={b99:.2} ns/op | head p50={h50:.2} p95={h95:.2} p99={h99:.2} ns/op | speedup_p50={:.2}x",
-                b50 / h50
-            );
-        }
-
-        const RDPID_RCX: [u8; 4] = [0xf3, 0x0f, 0xc7, 0xf9];
-        const MONITORX: [u8; 3] = [0x0f, 0x01, 0xfa];
-        const EXTRQ_IMM: [u8; 6] = [0x66, 0x0f, 0x78, 0xc0, 0x08, 0x04];
-        const INSERTQ_IMM: [u8; 6] = [0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x04];
-        const CLZERO_NONLOOP: [u8; 4] = [0x0f, 0x01, 0xfc, 0x90];
-        const CLWB_RAX: [u8; 4] = [0x66, 0x0f, 0xae, 0x30];
-
-        assert_eq!(classify(&ZERO_LOOP, 0x1000).op, Some(Op::ZeroLoop { limit: 1 }));
-        assert_eq!(classify(&RDPRU, 0x1020).op, Some(Op::Rdpru));
-        assert_eq!(classify(&MWAITX, 0x1040).op, Some(Op::Mwaitx));
-        assert_eq!(classify(&MONITORX, 0x1060).op, Some(Op::Monitorx));
-        assert_eq!(classify(&RDPID_RCX, 0x1080).op, Some(Op::Rdpid { reg: 1 }));
-        assert!(matches!(classify(&EXTRQ_IMM, 0x10a0).op, Some(Op::Extrq { .. })));
-        assert!(matches!(classify(&INSERTQ_IMM, 0x10c0).op, Some(Op::Insertq { .. })));
-        assert_eq!(classify(&CLZERO_NONLOOP, 0x10e0).op, Some(Op::Clzero { addr32: false }));
-        assert_eq!(classify(&CLWB_RAX, 0x1100).op, Some(Op::Clwb { plain: true }));
-
-        let zero_loop_win = make_window(&ZERO_LOOP);
-        let clzero_win = make_window(&CLZERO_NONLOOP);
-        let rdpru_win = make_window(&RDPRU);
-        let hot_stream: [([u8; WINDOW], u64); 8] = [
-            (zero_loop_win, 0x1_0000),
-            (rdpru_win, 0x1_0040),
-            (make_window(&MWAITX), 0x1_0080),
-            (make_window(&MONITORX), 0x1_00c0),
-            (make_window(&RDPID_RCX), 0x1_0100),
-            (make_window(&EXTRQ_IMM), 0x1_0140),
-            (make_window(&INSERTQ_IMM), 0x1_0180),
-            (zero_loop_win, 0x1_01c0),
-        ];
-
-        const ROUNDS: usize = 101;
-        const OPS: usize = 50_000;
-
-        thread_local! {
-            static BENCH_CACHE: RefCell<DecodedCache> = const { RefCell::new(DecodedCache::EMPTY) };
-            static BASE_REGIONS: Cell<BaseRegions4> = const { Cell::new(BaseRegions4::EMPTY) };
-            static BASE_ANSWERS: Cell<Answers> = const { Cell::new(Answers::EMPTY) };
-            static HEAD_REGIONS: RefCell<Regions> = const { RefCell::new(Regions::EMPTY) };
-            static HEAD_ANSWERS: RefCell<Answers> = const { RefCell::new(Answers::EMPTY) };
-        }
-
-        let cache_decode = |bytes: &[u8; WINDOW], rip: u64| -> Decoded {
-            let cached = BENCH_CACHE
-                .try_with(|c| c.try_borrow().ok()?.lookup(rip, bytes))
-                .ok()
-                .flatten();
-            if let Some(d) = cached {
-                return d;
-            }
-            let d = classify(bytes, rip);
-            let _ = BENCH_CACHE.try_with(|c| {
-                if let Ok(mut c) = c.try_borrow_mut() {
-                    c.insert(rip, bytes, d);
-                }
-            });
-            d
-        };
-
-        // 1. Repeated ZeroLoop hit at one hot RIP.
-        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
-        let _ = cache_decode(&zero_loop_win, 0x1_0000);
-        run_ab(
-            "zeroloop_hit",
-            ROUNDS,
-            OPS,
-            || {
-                for _ in 0..OPS {
-                    let bytes = black_box(&zero_loop_win);
-                    let rip = black_box(0x1_0000u64);
-                    black_box(classify(bytes, rip));
-                }
-            },
-            || {
-                for _ in 0..OPS {
-                    let bytes = black_box(&zero_loop_win);
-                    let rip = black_box(0x1_0000u64);
-                    black_box(cache_decode(bytes, rip));
-                }
-            },
-        );
-
-        // 2. 8-RIP cacheable hot stream hit.
-        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
-        for &(ref win, rip) in &hot_stream {
-            let _ = cache_decode(win, rip);
-        }
-        run_ab(
-            "hot_rip_stream_hit",
-            ROUNDS,
-            OPS,
-            || {
-                for i in 0..OPS {
-                    let (ref win, rip) = hot_stream[i & 7];
-                    black_box(classify(black_box(win), black_box(rip)));
-                }
-            },
-            || {
-                for i in 0..OPS {
-                    let (ref win, rip) = hot_stream[i & 7];
-                    black_box(cache_decode(black_box(win), black_box(rip)));
-                }
-            },
-        );
-
-        // 3. Modified-bytes invalidation at the same RIP (alternating ZeroLoop <-> Rdpru).
-        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
-        let mut alt_variants = [zero_loop_win, rdpru_win];
-        alt_variants[1][0..3].copy_from_slice(&RDPRU);
-        run_ab(
-            "modified_bytes_invalidation",
-            ROUNDS,
-            OPS,
-            || {
-                for i in 0..OPS {
-                    let win = black_box(&alt_variants[i & 1]);
-                    black_box(classify(win, black_box(0x2_0000)));
-                }
-            },
-            || {
-                for i in 0..OPS {
-                    let win = black_box(&alt_variants[i & 1]);
-                    black_box(cache_decode(win, black_box(0x2_0000)));
-                }
-            },
-        );
-
-        // 4. Uncacheable Clzero fallback alongside an 8-entry live cache.
-        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
-        for &(ref win, rip) in &hot_stream {
-            let _ = cache_decode(win, rip);
-        }
-        run_ab(
-            "clzero_uncacheable_fallback",
-            ROUNDS,
-            OPS,
-            || {
-                for _ in 0..OPS {
-                    black_box(classify(black_box(&clzero_win), black_box(0x3_0000)));
-                }
-            },
-            || {
-                for _ in 0..OPS {
-                    black_box(cache_decode(black_box(&clzero_win), black_box(0x3_0000)));
-                }
-            },
-        );
-
-        // 5. Mixed stream: 15 hot cacheable hits + 1 uncacheable Clzero fallback.
-        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
-        for &(ref win, rip) in &hot_stream {
-            let _ = cache_decode(win, rip);
-        }
-        run_ab(
-            "mixed_15_hot_1_clzero",
-            ROUNDS,
-            OPS,
-            || {
-                for i in 0..OPS {
-                    if i & 15 == 15 {
-                        black_box(classify(black_box(&clzero_win), black_box(0x3_0000)));
-                    } else {
-                        let (ref win, rip) = hot_stream[i & 7];
-                        black_box(classify(black_box(win), black_box(rip)));
-                    }
-                }
-            },
-            || {
-                for i in 0..OPS {
-                    if i & 15 == 15 {
-                        black_box(cache_decode(black_box(&clzero_win), black_box(0x3_0000)));
-                    } else {
-                        let (ref win, rip) = hot_stream[i & 7];
-                        black_box(cache_decode(black_box(win), black_box(rip)));
-                    }
-                }
-            },
-        );
-
-        // 6. Regions + Answers: 4-slot Cell copy (thrashing across 8 regions) vs 16-slot RefCell.
-        BASE_ANSWERS.with(|a| {
-            let mut ans = a.get();
-            ans.put(0x1ff8, true);
-            a.set(ans);
-        });
-        HEAD_ANSWERS.with(|a| a.borrow_mut().put(0x1ff8, true));
-        HEAD_REGIONS.with(|r| {
-            let mut reg = r.borrow_mut();
-            for i in 0..8 {
-                let s = 0x1_0000_0000 + (i as u64) * 0x10_0000;
-                reg.remember(s, s + 0x10_000);
-            }
-        });
-        const REG_OPS: usize = 200_000;
-        run_ab(
-            "regions4_cell_vs_regions16_refcell",
-            ROUNDS,
-            REG_OPS,
-            || {
-                for i in 0..REG_OPS {
-                    let s = 0x1_0000_0000 + ((i & 7) as u64) * 0x10_0000;
-                    let end = BASE_REGIONS
-                        .try_with(|r| {
-                            let mut reg = r.get();
-                            let found = reg.find(black_box(s + 0x100)).unwrap_or_else(|| {
-                                reg.remember(s, s + 0x10_000);
-                                s + 0x10_000
-                            });
-                            r.set(reg);
-                            found
-                        })
-                        .ok();
-                    let ans = BASE_ANSWERS
-                        .try_with(|a| a.get().get(black_box(0x1ff8)))
-                        .ok();
-                    black_box((end, ans));
-                }
-            },
-            || {
-                for i in 0..REG_OPS {
-                    let s = 0x1_0000_0000 + ((i & 7) as u64) * 0x10_0000;
-                    let end = HEAD_REGIONS
-                        .try_with(|r| {
-                            let mut reg = r.try_borrow_mut().ok()?;
-                            Some(reg.find(black_box(s + 0x100)).unwrap_or_else(|| {
-                                reg.remember(s, s + 0x10_000);
-                                s + 0x10_000
-                            }))
-                        })
-                        .ok()
-                        .flatten();
-                    let ans = HEAD_ANSWERS
-                        .try_with(|a| a.try_borrow().ok()?.get(black_box(0x1ff8)))
-                        .ok()
-                        .flatten();
-                    black_box((end, ans));
-                }
-            },
-        );
     }
 }
