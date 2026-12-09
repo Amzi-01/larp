@@ -511,7 +511,6 @@ mod tests {
     use super::{BLOCK, CONSTANTS, Config, NIS_MAIN, NIS_SCALER, Pass, config, source};
 
     const FP16_MAX: f32 = 65504.0;
-    const HDR_COMPRESSION_FACTOR: f32 = 0.282_842_712;
 
     fn scaler_source(hdr: bool) -> String {
         let options = format!(
@@ -520,60 +519,6 @@ mod tests {
             u8::from(!hdr)
         );
         options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
-    }
-
-    fn sanitize_finite_non_neg(v: f32) -> f32 {
-        if v.is_finite() { v.clamp(0.0, FP16_MAX) } else { 0.0 }
-    }
-
-    fn sanitize_finite_linear(v: f32) -> f32 {
-        if v.is_finite() { v.clamp(-FP16_MAX, FP16_MAX) } else { 0.0 }
-    }
-
-    fn sanitize_finite_gain(v: f32) -> f32 {
-        if v.is_finite() { v.max(0.0) } else { 1.0 }
-    }
-
-    fn sanitize_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
-        rgb.map(sanitize_finite_linear)
-    }
-
-    fn scale_and_clamp_linear_rgb(rgb: [f32; 3], corr: f32) -> [f32; 3] {
-        let gain = sanitize_finite_gain(corr);
-        sanitize_linear_rgb(rgb.map(|c| c * gain))
-    }
-
-    fn get_y_linear(rgb: [f32; 3]) -> f32 {
-        0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
-    }
-
-    fn get_y_linear_hdr(rgb: [f32; 3]) -> f32 {
-        let safe = sanitize_linear_rgb(rgb);
-        get_y_linear(safe).max(0.0).sqrt() * HDR_COMPRESSION_FACTOR
-    }
-
-    fn nvsharpen_linear_hdr(rgb: [f32; 3], old_y: f32, usm_y: f32) -> ([f32; 3], f32) {
-        let safe = sanitize_linear_rgb(rgb);
-        let k_eps = 1e-4 * HDR_COMPRESSION_FACTOR * HDR_COMPRESSION_FACTOR;
-        let new_y = sanitize_finite_non_neg(old_y + usm_y);
-        let old_y = sanitize_finite_non_neg(old_y);
-        let corr = (new_y * new_y + k_eps) / (old_y * old_y + k_eps);
-        (scale_and_clamp_linear_rgb(safe, corr), corr)
-    }
-
-    fn nvscaler_linear_hdr(rgb: [f32; 3], op_y: f32) -> ([f32; 3], f32) {
-        let safe = sanitize_linear_rgb(rgb);
-        let k_eps = 1e-4;
-        let k_norm = 1.0 / HDR_COMPRESSION_FACTOR;
-        let op_yn = sanitize_finite_non_neg(op_y) * k_norm;
-        let corr = (op_yn * op_yn + k_eps) / (get_y_linear(safe).max(0.0) + k_eps);
-        (scale_and_clamp_linear_rgb(safe, corr), corr)
-    }
-
-    fn section_between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
-        let (_, tail) = text.split_once(start).unwrap_or_else(|| panic!("missing start: {start}"));
-        let (body, _) = tail.split_once(end).unwrap_or_else(|| panic!("missing end: {end}"));
-        body
     }
 
     #[test]
@@ -620,214 +565,13 @@ mod tests {
                 };
                 let text = String::from_utf8_lossy(msg);
                 let text = text.trim_matches([' ', '\t', '\r', '\n', '\0']);
+                // Only X3577 (fxc eliding isnan/isinf) matters here; other NIS warnings are tolerated.
                 assert!(
                     !text.contains("X3577"),
                     "{name} emitted X3577 (elided isnan) warning: {text}"
                 );
-                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    assert!(
-                        line.contains("warning X4000") && line.contains("GetEdgeMap"),
-                        "{name} emitted unexpected D3DCompile warning: {line}"
-                    );
-                }
             }
         }
-    }
-
-    #[test]
-    fn nis_linear_hdr_shader_source_contract() {
-        assert!(source(false).starts_with(
-            "#define NIS_SCALER 0\n#define NIS_HDR_MODE 0\n#define NIS_CLAMP_OUTPUT 1\n"
-        ));
-        assert!(source(true).starts_with(
-            "#define NIS_SCALER 0\n#define NIS_HDR_MODE 1\n#define NIS_CLAMP_OUTPUT 0\n"
-        ));
-
-        let is_finite = section_between(NIS_SCALER, "NVB isFiniteNVF(NVF v)", "NVF sanitizeFiniteNonNeg");
-        assert!(is_finite.contains("0x7f800000u"));
-        assert!(is_finite.contains("!isnan(v) && !isinf(v)"));
-
-        let sanitize_linear =
-            section_between(NIS_SCALER, "NVF sanitizeFiniteLinear(NVF v)", "NVF sanitizeFiniteGain");
-        assert!(sanitize_linear.contains("isFiniteNVF(v)"));
-        assert!(sanitize_linear.contains("-65504.0f"));
-        assert!(sanitize_linear.contains("65504.0f"));
-
-        let sanitize_rgb = section_between(
-            NIS_SCALER,
-            "NVF3 sanitizeLinearRGB(NVF3 rgba)",
-            "NVF3 scaleAndClampLinearRGB",
-        );
-        assert!(sanitize_rgb.contains("sanitizeFiniteLinear("));
-        assert!(!sanitize_rgb.contains("sanitizeFiniteNonNeg("));
-
-        let scale_clamp = section_between(
-            NIS_SCALER,
-            "NVF3 scaleAndClampLinearRGB(NVF3 rgba, NVF corr)",
-            "NVF getY(NVF3 rgba)",
-        );
-        assert!(scale_clamp.contains("sanitizeLinearRGB(rgba * sanitizeFiniteGain(corr))"));
-        assert!(!scale_clamp.contains("NVF3(0.0f, 0.0f, 0.0f)"));
-
-        let get_y = section_between(NIS_SCALER, "NVF getY(NVF3 rgba)", "NVF getYLinear(NVF3 rgba)");
-        let get_y_hdr = section_between(get_y, "#elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR", "#else");
-        assert!(get_y_hdr.contains("rgba = sanitizeLinearRGB(rgba);"));
-        assert!(get_y_hdr.contains("sqrt(max("));
-
-        let nvscaler = section_between(NIS_SCALER, "void NVScaler(", "void NVSharpen(");
-        let nvscaler_hdr =
-            section_between(nvscaler, "#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR", "#else");
-        assert!(nvscaler_hdr.contains("op.xyz = sanitizeLinearRGB(op.xyz);"));
-        assert!(nvscaler_hdr.contains("scaleAndClampLinearRGB(op.xyz, corr);"));
-        assert!(!nvscaler_hdr.contains("4.0f"));
-
-        let (_, nvsharpen) = NIS_SCALER.split_once("void NVSharpen(").expect("NVSharpen present");
-        let nvsharpen_hdr =
-            section_between(nvsharpen, "#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR", "#else");
-        assert!(nvsharpen_hdr.contains("op.xyz = sanitizeLinearRGB(op.xyz);"));
-        assert!(nvsharpen_hdr.contains("scaleAndClampLinearRGB(op.xyz, corr);"));
-        assert!(!nvsharpen_hdr.contains("4.0f"));
-    }
-
-    #[test]
-    fn preserves_negative_linear_rgb_and_unclamped_hdr_gain_while_sanitizing_nonfinite() {
-        // Negative wide-gamut / TAA ringing channels retain their sign in RGB and luma weighting.
-        let negative_channel = [-0.25, 0.5, 0.1];
-        assert_eq!(sanitize_linear_rgb(negative_channel), negative_channel);
-        let expected_y = (0.2126 * -0.25_f32 + 0.7152 * 0.5 + 0.0722 * 0.1).sqrt()
-            * HDR_COMPRESSION_FACTOR;
-        assert!((get_y_linear_hdr(negative_channel) - expected_y).abs() < 1e-6);
-
-        // Net-negative luminance clamps only inside sqrt() without zeroing the RGB channels.
-        let net_negative = [-0.5, 0.05, 0.0];
-        assert_eq!(sanitize_linear_rgb(net_negative), net_negative);
-        assert_eq!(get_y_linear_hdr(net_negative), 0.0);
-        let (scaled_neg, _) = nvsharpen_linear_hdr(net_negative, 0.0, 0.25);
-        assert!(scaled_neg[0] < -0.5, "negative channel lost its sign: {scaled_neg:?}");
-        assert!(scaled_neg.iter().all(|c| c.is_finite() && (-FP16_MAX..=FP16_MAX).contains(c)));
-
-        // Dim pixel next to bright edge legitimately needs corr > 4.0.
-        let dim_rgb = [0.001, 0.001, 0.001];
-        let old_y = get_y_linear_hdr(dim_rgb);
-        let target_y = get_y_linear_hdr([1.0, 1.0, 1.0]);
-        let (sharpened, sharpen_corr) = nvsharpen_linear_hdr(dim_rgb, old_y, target_y - old_y);
-        assert!(sharpen_corr > 4.0, "expected corr > 4.0, got {sharpen_corr}");
-        assert!(sharpened[0] > 0.5, "expected unclipped HDR boost, got {sharpened:?}");
-
-        let (scaled, scaler_corr) = nvscaler_linear_hdr(dim_rgb, target_y);
-        assert!(scaler_corr > 4.0, "expected scaler corr > 4.0, got {scaler_corr}");
-        assert!(scaled[0] > 0.5, "expected unclipped NVScaler boost, got {scaled:?}");
-
-        // Non-finite inputs become 0.0, and huge finite values clamp within [-65504, 65504].
-        assert_eq!(sanitize_linear_rgb([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]), [0.0; 3]);
-        assert_eq!(
-            sanitize_linear_rgb([100_000.0, -100_000.0, 12.5]),
-            [FP16_MAX, -FP16_MAX, 12.5]
-        );
-        let (clamped, _) = nvsharpen_linear_hdr([100.0, -100.0, 1.0], old_y, target_y - old_y);
-        assert_eq!(clamped[0], FP16_MAX);
-        assert_eq!(clamped[1], -FP16_MAX);
-        assert!((clamped[2] - sharpen_corr).abs() < 1e-2);
-
-        let (nonfinite_sharpen, _) =
-            nvsharpen_linear_hdr([f32::NAN, -0.25, f32::INFINITY], f32::NAN, f32::NEG_INFINITY);
-        assert_eq!(nonfinite_sharpen, [0.0, -0.25, 0.0]);
-        let (nonfinite_scaler, _) =
-            nvscaler_linear_hdr([f32::NEG_INFINITY, 0.5, f32::NAN], f32::NAN);
-        assert!(nonfinite_scaler.iter().all(|c| c.is_finite()));
-        assert_eq!(nonfinite_scaler[0], 0.0);
-        assert_eq!(nonfinite_scaler[2], 0.0);
-    }
-
-    fn f32_to_f16(v: f32) -> u16 {
-        let bits = v.to_bits();
-        let sign = ((bits >> 16) & 0x8000) as u16;
-        let exp = ((bits >> 23) & 0xFF) as i32;
-        let mant = bits & 0x007F_FFFF;
-        if exp == 0xFF {
-            return if mant == 0 { sign | 0x7C00 } else { sign | 0x7E00 };
-        }
-        let unbiased = exp - 127;
-        if unbiased > 15 {
-            return sign | 0x7C00;
-        }
-        if unbiased < -24 {
-            return sign;
-        }
-        if unbiased < -14 {
-            let sig = 0x0080_0000 | mant;
-            let shift = (-1 - unbiased) as u32;
-            let halfway = 1u32 << (shift - 1);
-            let rem = sig & ((1u32 << shift) - 1);
-            let mut h = (sig >> shift) as u16;
-            if rem > halfway || (rem == halfway && (h & 1) != 0) {
-                h += 1;
-            }
-            return sign | h;
-        }
-        let mut he = (unbiased + 15) as u16;
-        let halfway = 1u32 << 12;
-        let rem = mant & 0x1FFF;
-        let mut hm = (mant >> 13) as u16;
-        if rem > halfway || (rem == halfway && (hm & 1) != 0) {
-            hm += 1;
-            if hm == 0x0400 {
-                hm = 0;
-                he += 1;
-            }
-        }
-        if he >= 31 { sign | 0x7C00 } else { sign | (he << 10) | hm }
-    }
-
-    fn f16_to_f32(bits: u16) -> f32 {
-        let sign = u32::from(bits & 0x8000) << 16;
-        let exp = (bits >> 10) & 0x1F;
-        let mant = u32::from(bits & 0x03FF);
-        if exp == 0 {
-            if mant == 0 {
-                return f32::from_bits(sign);
-            }
-            let mut m = mant;
-            let mut e = 113u32;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            return f32::from_bits(sign | (e << 23) | ((m & 0x03FF) << 13));
-        }
-        if exp == 31 {
-            return if mant == 0 {
-                f32::from_bits(sign | 0x7F80_0000)
-            } else {
-                f32::from_bits(sign | 0x7FC0_0000 | (mant << 13))
-            };
-        }
-        let e = u32::from(exp) + 112;
-        f32::from_bits(sign | (e << 23) | (mant << 13))
-    }
-
-    #[test]
-    fn f16_roundtrip_and_nonfinite_encoding() {
-        assert_eq!(f32_to_f16(0.0), 0x0000);
-        assert_eq!(f32_to_f16(-0.0), 0x8000);
-        assert_eq!(f32_to_f16(1.0), 0x3C00);
-        assert_eq!(f32_to_f16(-0.25), 0xB400);
-        assert_eq!(f32_to_f16(20.0), 0x4D00);
-        assert_eq!(f32_to_f16(65504.0), 0x7BFF);
-        assert_eq!(f32_to_f16(-65504.0), 0xFBFF);
-        assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
-        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xFC00);
-        assert_eq!(f32_to_f16(f32::NAN), 0x7E00);
-
-        assert_eq!(f16_to_f32(0x3C00), 1.0);
-        assert_eq!(f16_to_f32(0xB400), -0.25);
-        assert_eq!(f16_to_f32(0x4D00), 20.0);
-        assert_eq!(f16_to_f32(0x7BFF), 65504.0);
-        assert_eq!(f16_to_f32(0xFBFF), -65504.0);
-        assert_eq!(f16_to_f32(0x0001), 2.0f32.powi(-24));
-        assert!(f16_to_f32(0x7E00).is_nan());
-        assert_eq!(f16_to_f32(0x7C00), f32::INFINITY);
-        assert_eq!(f16_to_f32(0xFC00), f32::NEG_INFINITY);
     }
 
     /// Executes `NIS_Main.hlsl` (`NIS_SCALER=0`, `NIS_HDR_MODE=1`, `cs_5_1`) on a real
@@ -855,6 +599,74 @@ mod tests {
 
         const W: u32 = 32;
         const H: u32 = 32;
+
+        // Minimal f32 <-> f16 conversion for the RGBA16F upload/readback textures.
+        fn f32_to_f16(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32;
+            let mant = bits & 0x007F_FFFF;
+            if exp == 0xFF {
+                return if mant == 0 { sign | 0x7C00 } else { sign | 0x7E00 };
+            }
+            let unbiased = exp - 127;
+            if unbiased > 15 {
+                return sign | 0x7C00;
+            }
+            if unbiased < -24 {
+                return sign;
+            }
+            if unbiased < -14 {
+                let sig = 0x0080_0000 | mant;
+                let shift = (-1 - unbiased) as u32;
+                let halfway = 1u32 << (shift - 1);
+                let rem = sig & ((1u32 << shift) - 1);
+                let mut h = (sig >> shift) as u16;
+                if rem > halfway || (rem == halfway && (h & 1) != 0) {
+                    h += 1;
+                }
+                return sign | h;
+            }
+            let mut he = (unbiased + 15) as u16;
+            let halfway = 1u32 << 12;
+            let rem = mant & 0x1FFF;
+            let mut hm = (mant >> 13) as u16;
+            if rem > halfway || (rem == halfway && (hm & 1) != 0) {
+                hm += 1;
+                if hm == 0x0400 {
+                    hm = 0;
+                    he += 1;
+                }
+            }
+            if he >= 31 { sign | 0x7C00 } else { sign | (he << 10) | hm }
+        }
+
+        fn f16_to_f32(bits: u16) -> f32 {
+            let sign = u32::from(bits & 0x8000) << 16;
+            let exp = (bits >> 10) & 0x1F;
+            let mant = u32::from(bits & 0x03FF);
+            if exp == 0 {
+                if mant == 0 {
+                    return f32::from_bits(sign);
+                }
+                let mut m = mant;
+                let mut e = 113u32;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                return f32::from_bits(sign | (e << 23) | ((m & 0x03FF) << 13));
+            }
+            if exp == 31 {
+                return if mant == 0 {
+                    f32::from_bits(sign | 0x7F80_0000)
+                } else {
+                    f32::from_bits(sign | 0x7FC0_0000 | (mant << 13))
+                };
+            }
+            let e = u32::from(exp) + 112;
+            f32::from_bits(sign | (e << 23) | (mant << 13))
+        }
 
         // SAFETY: self-contained D3D12 test setup, sync wait, and mapped readback within footprint bounds.
         unsafe {

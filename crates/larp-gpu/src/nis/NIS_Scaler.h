@@ -268,6 +268,7 @@ NVF sanitizeFiniteNonNeg(NVF v)
 
 NVF sanitizeFiniteLinear(NVF v)
 {
+    // +-65504 is the FP16 max: finite values inside FP16 range pass through unchanged; only out-of-range values are clamped.
     return isFiniteNVF(v) ? clamp(v, NVF(-65504.0f), NVF(65504.0f)) : NVF(0.0f);
 }
 
