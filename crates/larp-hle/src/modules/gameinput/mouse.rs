@@ -87,25 +87,38 @@ fn clear_live_mouse_handoff() {
     discard_motion();
 }
 
+/// The live mouse & keyboard gate `mode` resolves to, given the persisted
+/// `controls.ini` entries: Gamepad forces it off, Mouse & keyboard forces it
+/// on, and Auto follows the stored `enabled` key (on when it is absent). The
+/// store initializer and [`set_controls_mode_live`] both use this, so Auto
+/// resolves to the same gate before and after `controls.ini` loads.
+fn mnk_gate_for(mode: ControlsMode, entries: &HashMap<String, String>) -> bool {
+    match mode {
+        ControlsMode::Pad => false,
+        ControlsMode::Mnk => true,
+        ControlsMode::Auto => entries
+            .get("enabled")
+            .is_none_or(|v| !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))),
+    }
+}
+
 /// Switches [`controls_mode`] live without requiring a restart. Mouse capture,
 /// direct camera look (`crate::mousehook`), and world-map mouse controls
 /// (`crate::mapmouse`) switch live; only Scaleform button icons remain
 /// restart-bound.
+///
+/// The gate is always resolved through the loaded store: if `controls.ini` is
+/// not loaded yet, it is loaded here with the new mode already in place. There
+/// is no provisional pre-load gate (such as `mode != Pad`), so picking Auto
+/// while `controls.ini` says `enabled = 0` never briefly enables the mouse &
+/// keyboard handoff during startup or a settings import.
 pub fn set_controls_mode_live(mode: ControlsMode) {
     let _ = controls_mode();
     CONTROLS_MODE.store(mode as u8, Ordering::Release);
-    if STORE_INIT.load(Ordering::Acquire) {
+    {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.enabled = match mode {
-            ControlsMode::Pad => false,
-            ControlsMode::Mnk => true,
-            ControlsMode::Auto => guard.entries.get("enabled").is_none_or(|v| {
-                !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
-            }),
-        };
+        guard.enabled = mnk_gate_for(mode, &guard.entries);
         sync_atomics(&guard);
-    } else {
-        MNK_LIVE_ENABLED.store(mode != ControlsMode::Pad, Ordering::Relaxed);
     }
     if mode == ControlsMode::Pad {
         clear_live_mouse_handoff();
@@ -1150,7 +1163,6 @@ fn store() -> &'static Mutex<LiveStore> {
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or(AutoCenterMode::On);
-        let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
@@ -1213,11 +1225,7 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             auto_center = mode;
         }
-        if controls_mode() == ControlsMode::Auto
-            && let Some(v) = custom.get("enabled")
-        {
-            enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
-        }
+        let enabled = mnk_gate_for(controls_mode(), &custom);
         let profile = load_profile(&mut raw_text, &mut custom);
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
@@ -4199,6 +4207,47 @@ mod tests {
 
         set_controls_mode_live(ControlsMode::Auto);
         assert_eq!(controls_mode(), ControlsMode::Auto);
+    }
+
+    #[test]
+    fn auto_keeps_a_persisted_enabled_0_off_across_the_store_load() {
+        // What the store initializer computes when `controls.ini` loads after
+        // Auto was already selected (it calls `mnk_gate_for(controls_mode(), ..)`).
+        let off = parse_ini_text("enabled = 0\n");
+        assert!(!mnk_gate_for(ControlsMode::Auto, &off));
+        assert!(!mnk_gate_for(ControlsMode::Auto, &parse_ini_text("enabled = off\n")));
+        assert!(!mnk_gate_for(ControlsMode::Auto, &parse_ini_text("enabled = false\n")));
+        assert!(mnk_gate_for(ControlsMode::Auto, &HashMap::new()));
+        assert!(!mnk_gate_for(ControlsMode::Pad, &HashMap::new()));
+        assert!(mnk_gate_for(ControlsMode::Mnk, &off));
+
+        struct RestoreEnabled(Option<String>);
+        impl Drop for RestoreEnabled {
+            fn drop(&mut self) {
+                let mut g = store().lock().unwrap_or_else(|e| e.into_inner());
+                match self.0.take() {
+                    Some(v) => g.entries.insert("enabled".to_owned(), v),
+                    None => g.entries.remove("enabled"),
+                };
+            }
+        }
+
+        let _guard = lock_controls_mode_for_test();
+        // Selecting a mode loads the store rather than guessing a gate first.
+        set_controls_mode_live(ControlsMode::Auto);
+        assert!(STORE_INIT.load(Ordering::Acquire));
+        // Declared after `_guard`, so the entry is restored before the guard
+        // re-applies the previous mode.
+        let _restore = RestoreEnabled(
+            store().lock().unwrap_or_else(|e| e.into_inner()).entries.insert("enabled".to_owned(), "0".to_owned()),
+        );
+
+        set_controls_mode_live(ControlsMode::Mnk);
+        assert!(mnk_enabled());
+        set_controls_mode_live(ControlsMode::Auto);
+        assert!(!MNK_LIVE_ENABLED.load(Ordering::Relaxed));
+        assert!(!mnk_enabled());
+        assert!(!store().lock().unwrap_or_else(|e| e.into_inner()).enabled);
     }
 
     #[test]
