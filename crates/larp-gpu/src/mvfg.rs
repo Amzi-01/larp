@@ -715,224 +715,38 @@ pub(crate) fn interface(
 #[cfg(test)]
 mod tests {
     use super::{
-        CLEAR, CONSTANTS, Context, Constants, DOWN, Frame, HISTORY_REST, KEYS, LEVELS, PASSES, PREP, RESOLVE, SOURCE,
-        SCATTER, Shared, TABLE, TABLES, TIE, UP, active_mip_size, key_buffer_elements, make_resource_on, read_format,
-        texture_desc, write_format,
+        CLEAR, CONSTANTS, Context, Constants, Frame, HISTORY_REST, KEYS, LEVELS, PASSES, SCATTER, SOURCE, Shared, TABLE,
+        TABLES, TIE, active_mip_size, key_buffer_elements, make_resource_on, texture_desc,
     };
 
-    // NOTE: The four pure-Rust tests (`scatter_tie_break_*`, `scatter_key_*`, `unequal_a_b_*`,
-    // `active_pyramid_bounds_*`) document and pin the intended Rust-side math and mip-bound
-    // invariants; they do not parse or run the HLSL themselves.
-    // Real shader compilation is checked in CI by `mvfg_hlsl_all_passes_compile`, and real GPU
-    // execution of the compiled `mvfg.hlsl` pipelines (with D3D12 Debug Layer, GBV, readbacks,
-    // and timestamp timing) is tested in `mvfg_gpu_executes_all_passes_with_gbv_and_timestamps`.
-
-    /// Documents the intended `mvfg.hlsl` `PASS == 2/8/3` key/tie calculation.
-    fn scatter_score_and_tie(o: [u32; 2], rsz: [u32; 2], vxy: [f32; 2], vz: f32) -> (u32, u32) {
-        let len = (vxy[0] * vxy[0] + vxy[1] * vxy[1]).sqrt();
-        let inv_speed = 255u32 - len.clamp(0.0, 255.0) as u32;
-        let band = if vz > 0.0 {
-            let q = ((vz.log2() + 40.0) * 3.8018).floor().clamp(0.0, 159.0) as u32;
-            q + 2
-        } else {
-            1
-        };
-        let key = (band << 8) | inv_speed;
-        let tie = o[1] * rsz[0] + o[0] + 1;
-        (key, tie)
-    }
-
-    /// Mirrors `mvfg.hlsl` `mA(q)` coordinate clamp and A/B resolution scaling.
-    fn sample_m_a(q: [i32; 2], rsz: [u32; 2], rsz_a: [u32; 2], mv_a: impl Fn([u32; 2]) -> [f32; 2]) -> [f32; 2] {
-        let clamped = [
-            q[0].clamp(0, rsz_a[0].max(1) as i32 - 1) as u32,
-            q[1].clamp(0, rsz_a[1].max(1) as i32 - 1) as u32,
-        ];
-        let m = mv_a(clamped);
-        if rsz_a == rsz {
-            m
-        } else {
-            [
-                m[0] * (rsz[0] as f32 / rsz_a[0].max(1) as f32),
-                m[1] * (rsz[1] as f32 / rsz_a[1].max(1) as f32),
-            ]
-        }
-    }
-
+    /// `active_mip_size` gives the same level sizes as the repeated `div_ceil(2)` halving it replaced, and
+    /// `key_buffer_elements` allocates two `u32` slots (score, tie index) per render texel that still fit the
+    /// `u32` UAV `NumElements` at 8K.
     #[test]
-    fn scatter_tie_break_is_collision_free_across_256_px_offsets() {
-        for rsz in [[1920, 1080], [3840, 2160], [7680, 4320]] {
-            // Four source texels separated by 256 on X, Y, and both axes —
-            // previously colliding on `(o.y & 0xFF) << 8 | (o.x & 0xFF)` —
-            // with identical depth band and motion magnitude.
-            let candidates = [
-                ([120, 96], [260.0f32, 260.0]),
-                ([120 + 256, 96], [4.0, 367.67]),
-                ([120, 96 + 256], [367.67, 4.0]),
-                ([120 + 256, 96 + 256], [-260.0, -260.0]),
-            ];
-            let vz = 0.25f32;
-            let scored: Vec<_> = candidates
-                .iter()
-                .map(|&(o, vxy)| (o, scatter_score_and_tie(o, rsz, vxy, vz)))
-                .collect();
-
-            // Scores tie on band and inv_speed; linear tie indices are all nonzero and unique.
-            let first_key = scored[0].1.0;
-            assert!(first_key > 0);
-            for &(_, (key, tie)) in &scored {
-                assert_eq!(key, first_key);
-                assert!(tie >= 1);
+    fn active_mip_size_and_key_buffer_elements_match_allocation() {
+        for render in [[1920, 1080], [1919, 1079], [1280, 720], [3840, 2160], [7680, 4320], [1, 1]] {
+            let mut s = render;
+            for l in 0..=LEVELS as u32 {
+                assert_eq!(active_mip_size(render, l), s, "{render:?} level {l}");
+                s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
             }
-            let ties: std::collections::HashSet<u32> = scored.iter().map(|&(_, (_, tie))| tie).collect();
-            assert_eq!(ties.len(), candidates.len());
-
-            // Simulate PASS 2 (InterlockedMax key), PASS 8 (InterlockedMax tie), PASS 3 (single writer)
-            // in forward and reverse thread order: the same single writer wins deterministically.
-            let run_passes = |order: &[usize]| -> Vec<[u32; 2]> {
-                let mut key_slot = 0u32;
-                let mut tie_slot = 0u32;
-                for &idx in order {
-                    key_slot = key_slot.max(scored[idx].1.0);
-                }
-                for &idx in order {
-                    if scored[idx].1.0 == key_slot {
-                        tie_slot = tie_slot.max(scored[idx].1.1);
-                    }
-                }
-                order
-                    .iter()
-                    .filter(|&&idx| scored[idx].1.0 == key_slot && scored[idx].1.1 == tie_slot)
-                    .map(|&idx| scored[idx].0)
-                    .collect()
-            };
-
-            let fwd = run_passes(&[0, 1, 2, 3]);
-            let rev = run_passes(&[3, 2, 1, 0]);
-            assert_eq!(fwd, vec![[120 + 256, 96 + 256]]);
-            assert_eq!(rev, fwd);
-
-            // Key buffer fits two u32 slots per texel within u32 bounds up to 8K.
-            assert!(key_buffer_elements(rsz) == u64::from(rsz[0]) * u64::from(rsz[1]) * 2);
-            assert!(u32::try_from(key_buffer_elements(rsz)).is_ok());
+            let elements = key_buffer_elements(render);
+            assert_eq!(elements, u64::from(render[0]) * u64::from(render[1]) * 2);
+            assert!(u32::try_from(elements).is_ok(), "{render:?} keys overflow u32 NumElements");
         }
     }
 
+    /// Pins the shader side of the scatter fix in the embedded `mvfg.hlsl`: the tie index is no longer
+    /// wrapped to 8 bits, `SCATTER` writes only when both `keys` slots match, and `RESOLVE` reads the
+    /// score from the first of the two slots.
     #[test]
-    fn scatter_key_orders_sky_below_depth_and_slower_motion_first() {
-        let rsz = [1920, 1080];
-        let (sky_fast, _) = scatter_score_and_tie([0, 0], rsz, [100.0, 0.0], 0.0);
-        let (sky_slow, _) = scatter_score_and_tie([1, 0], rsz, [2.0, 0.0], 0.0);
-        let (far_obj, _) = scatter_score_and_tie([2, 0], rsz, [100.0, 0.0], 1e-6);
-        let (near_fast, _) = scatter_score_and_tie([3, 0], rsz, [64.0, 0.0], 0.5);
-        let (near_slow, _) = scatter_score_and_tie([4, 0], rsz, [1.0, 0.0], 0.5);
-
-        assert!(sky_fast > 0);
-        assert!(sky_slow > sky_fast);
-        assert!(far_obj > sky_slow);
-        assert!(near_fast > far_obj);
-        assert!(near_slow > near_fast);
-        // Extreme motion / depth values stay bounded without overflowing band or inv_speed.
-        let (huge_mv_key, _) = scatter_score_and_tie([5, 0], rsz, [1e20, 0.0], 0.5);
-        let (near_max_key, _) = scatter_score_and_tie([6, 0], rsz, [0.0, 0.0], 1e20);
-        assert!(huge_mv_key >= 256);
-        assert!(near_max_key >= near_slow);
-    }
-
-    #[test]
-    fn unequal_a_b_dimensions_rescale_and_clamp_edge_texels() {
-        let rsz_b = [1920, 1080];
-        let rsz_a = [1280, 720];
-        // Motion in frame A is 10x6 px in 720p space -> 15x9 px in 1080p space.
-        let scaled = sample_m_a([1279, 719], rsz_b, rsz_a, |q| {
-            assert_eq!(q, [1279, 719]);
-            [10.0, -6.0]
-        });
-        assert!((scaled[0] - 15.0).abs() < 1e-5);
-        assert!((scaled[1] + 9.0).abs() < 1e-5);
-
-        // Shrinking from 1080p in A to 720p in B scales vectors down to 720p space.
-        let shrunk = sample_m_a([1919, 1079], rsz_a, rsz_b, |q| {
-            assert_eq!(q, [1919, 1079]);
-            [15.0, -9.0]
-        });
-        assert!((shrunk[0] - 10.0).abs() < 1e-5);
-        assert!((shrunk[1] + 6.0).abs() < 1e-5);
-
-        // Out-of-bounds edge coordinates clamp cleanly to [0, rszA - 1].
-        let clamped_neg = sample_m_a([-5, -3], rsz_b, rsz_a, |q| {
-            assert_eq!(q, [0, 0]);
-            [2.0, 4.0]
-        });
-        assert!((clamped_neg[0] - 3.0).abs() < 1e-5);
-        assert!((clamped_neg[1] - 6.0).abs() < 1e-5);
-
-        let clamped_over = sample_m_a([1500, 900], rsz_b, rsz_a, |q| {
-            assert_eq!(q, [1279, 719]);
-            [4.0, 2.0]
-        });
-        assert!((clamped_over[0] - 6.0).abs() < 1e-5);
-        assert!((clamped_over[1] - 3.0).abs() < 1e-5);
-
-        // Equal dimensions preserve the vector identically.
-        let same = sample_m_a([1919, 1079], rsz_b, rsz_b, |_| [7.25, -3.5]);
-        assert_eq!(same, [7.25, -3.5]);
-    }
-
-    #[test]
-    fn active_pyramid_bounds_clear_tails_and_clamp_edge_texels() {
-        // Context allocated for 2560x1440, current frame renders at odd 1919x1079.
-        let alloc = [2560, 1440];
-        let active = [1919, 1079];
-        assert_eq!(active_mip_size(alloc, 0), [2560, 1440]);
-        assert_eq!(active_mip_size(active, 0), [1919, 1079]);
-        assert_eq!(active_mip_size(active, 1), [960, 540]);
-
-        // CLEAR covers full allocated level 0 while keys writes are bounded by active rsz.
-        let clear_extent = active_mip_size(alloc, 0);
-        let mut keys_written = 0u64;
-        let mut cleared_level0 = 0u64;
-        for y in 0..clear_extent[1] {
-            for x in 0..clear_extent[0] {
-                cleared_level0 += 1;
-                if x < active[0] && y < active[1] {
-                    keys_written += 1;
-                }
-            }
-        }
-        assert_eq!(cleared_level0, 2560 * 1440);
-        assert_eq!(keys_written, 1919 * 1079);
-        let max_active_slot = ((active[1] - 1) * active[0] + (active[0] - 1)) * 2;
-        assert!(u64::from(max_active_slot + 1) < key_buffer_elements(alloc));
-
-        // DOWN + UP across all mip levels clear tails, bound child reads, and clamp parent reads down to 1x1.
-        for active_case in [active, [1, 1]] {
-            for l in 0..LEVELS as u32 {
-                let fine = active_mip_size(active_case, l);
-                let parent = active_mip_size(active_case, l + 1);
-                let alloc_dst = active_mip_size(alloc, l + 1);
-                assert!(parent[0] <= alloc_dst[0] && parent[1] <= alloc_dst[1]);
-                for j in 0..4u32 {
-                    let q = [(parent[0] - 1) * 2 + (j & 1), (parent[1] - 1) * 2 + (j >> 1)];
-                    let in_bounds = q[0] < fine[0] && q[1] < fine[1];
-                    if j == 0 {
-                        assert!(in_bounds);
-                    }
-                }
-                let max_edge = [fine[0] - 1, fine[1] - 1];
-                let mapped = [(max_edge[0] / 2).min(parent[0] - 1), (max_edge[1] / 2).min(parent[1] - 1)];
-                assert!(mapped[0] < parent[0] && mapped[1] < parent[1]);
-            }
-        }
-
-        // Shader uses two-slot keys and does not wrap ties at 8 bits.
+    fn mvfg_hlsl_scatter_uses_two_slot_keys() {
         assert!(!SOURCE.contains("& 0xFFu"));
         assert!(SOURCE.contains("keys[slot + 1u] == tie"));
         assert!(SOURCE.contains("keys[(uint(r.y) * rsz.x + uint(r.x)) * 2u] == 0u"));
     }
 
-    /// Compiles every pass (`PASS=0..8`) of the actual embedded `mvfg.hlsl` via `D3DCompile` (`cs_5_1`),
-    /// closing the gap between pure-Rust math documentation tests and the real HLSL shader.
+    /// Compiles every pass (`PASS=0..8`) of the actual embedded `mvfg.hlsl` via `D3DCompile` (`cs_5_1`).
     #[cfg(windows)]
     #[test]
     fn mvfg_hlsl_all_passes_compile() {
@@ -1555,7 +1369,9 @@ mod tests {
                 runner.upload_texture(&tex_b.vectors, HISTORY_REST, HISTORY_REST, rsz[0], rsz[1], &mv_b);
 
                 let expected_tie = 356u32 * 512 + 356 + 1;
-                let (expected_key_full, _) = scatter_score_and_tie([356, 356], rsz, [-256.0, -256.0], 0.5);
+                // Shader key for z = 0.5, |v| = 362 px: band = floor((log2(0.5) + 40) * 3.8018) + 2 = 150,
+                // inv_speed = 255 - min(|v|, 255) = 0, key = (150 << 8) | 0.
+                let expected_key_full = 150u32 << 8;
                 let out_b = [tex_b.output.clone()];
                 for run in 0..10 {
                     ctx.generate_on(
@@ -1605,7 +1421,8 @@ mod tests {
                     rsz[1],
                     &dil_host,
                 );
-                let (expected_unsat_key, _) = scatter_score_and_tie([356, 356], rsz, [-160.0, -160.0], 0.5);
+                // Same band (150) at z = 0.5; |v| = 226.3 px gives inv_speed = 255 - 226 = 29.
+                let expected_unsat_key = (150u32 << 8) | 29;
                 for run in 0..10 {
                     let first = shared.next.fetch_add(1, Relaxed);
                     let slot_idx = (first % TABLES) * TABLE;
@@ -1849,430 +1666,22 @@ mod tests {
             assert_info_queue_clean(&runner.device, "final teardown");
             eprintln!("[GBV] ALL GPU readbacks passed with 0 Debug Layer / GBV errors and GetDeviceRemovedReason() == S_OK");
         }
-
-        fn build_baseline_8pass_pipelines(device: &ID3D12Device, root: &ID3D12RootSignature) -> Vec<ID3D12PipelineState> {
-            let norm = SOURCE.replace("\r\n", "\n");
-            let base_src = norm
-                .replace(
-                    "    if (o.x < int(rsz.x) && o.y < int(rsz.y))\n    {\n        const uint slot = (uint(o.y) * rsz.x + uint(o.x)) * 2u;\n        keys[slot] = 0u;\n        keys[slot + 1u] = 0u;\n    }",
-                    "    if (o.x < int(rsz.x) && o.y < int(rsz.y))\n        keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;",
-                )
-                .replace(
-                    "const uint slot = (uint(q.y) * rsz.x + uint(q.x)) * 2u;",
-                    "const uint slot = uint(q.y) * rsz.x + uint(q.x);",
-                )
-                .replace("if (keys[slot] == key && keys[slot + 1u] == tie)", "if (keys[slot] == key)")
-                .replace("keys[(uint(r.y) * rsz.x + uint(r.x)) * 2u] == 0u", "keys[uint(r.y) * rsz.x + uint(r.x)] == 0u");
-            assert_ne!(base_src, norm, "baseline shader replacement did not match");
-
-            let mut pipelines = Vec::with_capacity(8);
-            for pass in 0..8 {
-                let src = format!("#define PASS {pass}\n{base_src}");
-                let code = crate::host::compile(&src, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                    .expect("compile baseline pass");
-                // SAFETY: live root signature and compiled bytecode.
-                let pso = unsafe {
-                    device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(root),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                        ..Default::default()
-                    })
-                }
-                .expect("CreateComputePipelineState baseline");
-                pipelines.push(pso);
-            }
-            pipelines
-        }
-
-        fn percentile_us(sorted_us: &[f64], p: f64) -> f64 {
-            let idx = ((sorted_us.len() - 1) as f64 * p).round() as usize;
-            sorted_us[idx.min(sorted_us.len() - 1)]
-        }
-
-        /// Measures production-mode (no Debug Layer / no GBV) GPU pass timing via D3D12 Timestamp Query Heap.
-        fn run_gpu_timing() {
-            let (device, adapter_name) = make_hardware_device(false);
-            let shared = Shared::new(&device).expect("Shared::new on clean hardware device");
-            let base_pipelines = build_baseline_8pass_pipelines(&device, &shared.root);
-            let mut runner = GpuRunner::new(device, false);
-
-            // SAFETY: querying hardware GPU timestamp frequency and creating timestamp query heap.
-            let freq = unsafe { runner.queue.GetTimestampFrequency() }.expect("GetTimestampFrequency") as f64;
-            const QUERIES_PER_RUN: u32 = 18; // 9 passes * (start, end)
-            let mut query_heap: Option<ID3D12QueryHeap> = None;
-            unsafe {
-                runner.device.CreateQueryHeap(
-                    &D3D12_QUERY_HEAP_DESC {
-                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                        Count: QUERIES_PER_RUN,
-                        NodeMask: 0,
-                    },
-                    &mut query_heap,
-                )
-            }
-            .expect("CreateQueryHeap TIMESTAMP");
-            let query_heap = query_heap.expect("query_heap");
-            let ts_readback =
-                runner.make_buffer(u64::from(QUERIES_PER_RUN) * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-
-            for (label, rsz, osz) in [("1080p->1080p", [1920u32, 1080u32], [1920u32, 1080u32]), ("720p->1080p", [1280u32, 720u32], [1920u32, 1080u32])] {
-                let ctx_pr = Context::make_on(&runner.device, osz, DXGI_FORMAT_R8G8B8A8_UNORM, rsz).expect("Context PR");
-                // Baseline 1-slot keys buffer (4 bytes/texel vs PR #1423's 8 bytes/texel).
-                let base_key_elems = u64::from(rsz[0]) * u64::from(rsz[1]);
-                let base_keys = make_resource_on(
-                    &runner.device,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: base_key_elems * 4,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        Format: DXGI_FORMAT_UNKNOWN,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        ..Default::default()
-                    },
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    "baseline keys",
-                )
-                .expect("baseline keys");
-
-                let tex_a = FrameTexSet::new(&runner, osz, rsz);
-                let tex_b = FrameTexSet::new(&runner, osz, rsz);
-                runner.upload_texture(
-                    &tex_a.picture,
-                    HISTORY_REST,
-                    HISTORY_REST,
-                    osz[0],
-                    osz[1],
-                    &vec![[64u8, 96, 128, 255]; osz[0] as usize * osz[1] as usize],
-                );
-                runner.upload_texture(
-                    &tex_a.depth,
-                    HISTORY_REST,
-                    HISTORY_REST,
-                    rsz[0],
-                    rsz[1],
-                    &vec![0.4f32; rsz[0] as usize * rsz[1] as usize],
-                );
-                runner.upload_texture(
-                    &tex_a.vectors,
-                    HISTORY_REST,
-                    HISTORY_REST,
-                    rsz[0],
-                    rsz[1],
-                    &vec![[6.0f32, -3.0f32]; rsz[0] as usize * rsz[1] as usize],
-                );
-                runner.upload_texture(
-                    &tex_b.picture,
-                    HISTORY_REST,
-                    HISTORY_REST,
-                    osz[0],
-                    osz[1],
-                    &vec![[180u8, 120, 90, 255]; osz[0] as usize * osz[1] as usize],
-                );
-                let mut depth_b = vec![0.45f32; rsz[0] as usize * rsz[1] as usize];
-                let mut mv_b = vec![[6.0f32, -3.0f32]; rsz[0] as usize * rsz[1] as usize];
-                for y in (rsz[1] / 3) as usize..(2 * rsz[1] / 3) as usize {
-                    for x in (rsz[0] / 3) as usize..(2 * rsz[0] / 3) as usize {
-                        depth_b[y * rsz[0] as usize + x] = 0.7;
-                        mv_b[y * rsz[0] as usize + x] = [-14.0, 5.0];
-                    }
-                }
-                runner.upload_texture(&tex_b.depth, HISTORY_REST, HISTORY_REST, rsz[0], rsz[1], &depth_b);
-                runner.upload_texture(&tex_b.vectors, HISTORY_REST, HISTORY_REST, rsz[0], rsz[1], &mv_b);
-
-                // Populate descriptor table 0 for PR #1423 and table 1 for 8-pass baseline.
-                let write_table = |slot_idx: u32, keys_res: &ID3D12Resource, key_elems: u64| {
-                    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot_idx + at) * shared.step) as usize };
-                    let srv = |res: &ID3D12Resource, fmt: DXGI_FORMAT, at: u32| {
-                        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: read_format(fmt),
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-                            },
-                        };
-                        // SAFETY: valid device, live resource, valid descriptor slot.
-                        unsafe { runner.device.CreateShaderResourceView(res, Some(&d), cpu(at)) };
-                    };
-                    let uav_tex = |res: &ID3D12Resource, fmt: DXGI_FORMAT, at: u32| {
-                        let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                            Format: fmt,
-                            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
-                            },
-                        };
-                        // SAFETY: valid device, live resource, valid descriptor slot.
-                        unsafe { runner.device.CreateUnorderedAccessView(res, None::<&ID3D12Resource>, Some(&d), cpu(at)) };
-                    };
-                    srv(&tex_a.picture, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
-                    srv(&tex_b.picture, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
-                    srv(&tex_b.depth, DXGI_FORMAT_R32_FLOAT, 2);
-                    srv(&tex_b.vectors, DXGI_FORMAT_R32G32_FLOAT, 3);
-                    srv(&tex_a.depth, DXGI_FORMAT_R32_FLOAT, 4);
-                    srv(&tex_a.vectors, DXGI_FORMAT_R32G32_FLOAT, 5);
-                    uav_tex(&ctx_pr.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, 6);
-                    let kdesc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: DXGI_FORMAT_R32_UINT,
-                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_UAV {
-                                FirstElement: 0,
-                                NumElements: u32::try_from(key_elems).unwrap(),
-                                ..Default::default()
-                            },
-                        },
-                    };
-                    // SAFETY: valid device, live buffer, valid descriptor slot.
-                    unsafe { runner.device.CreateUnorderedAccessView(keys_res, None::<&ID3D12Resource>, Some(&kdesc), cpu(7)) };
-                    for (l, lvl) in ctx_pr.levels.iter().enumerate() {
-                        uav_tex(lvl, DXGI_FORMAT_R16G16B16A16_FLOAT, 8 + l as u32);
-                    }
-                    uav_tex(&tex_b.output, write_format(DXGI_FORMAT_R8G8B8A8_UNORM), 15);
-                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot_idx * shared.step) }
-                };
-
-                let tbl_pr = write_table(0, &ctx_pr.keys, key_buffer_elements(rsz));
-                let tbl_base = write_table(TABLE, &base_keys, base_key_elems);
-
-                let all_uav = D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                            pResource: std::mem::ManuallyDrop::new(None),
-                        }),
-                    },
-                };
-                let base_c = Constants {
-                    rsz,
-                    rsz_a: rsz,
-                    osz,
-                    vscale: [1.0, 1.0],
-                    vscale_a: [1.0, 1.0],
-                    t: 0.5,
-                    level: 0,
-                    flags: 1, // F_DEPTH_INVERTED
-                    near: 0.1,
-                    far: 1000.0,
-                    pad: 0,
-                };
-
-                let mut run_variant = |with_tie: bool, iters: usize, warmup: usize| -> (Vec<f64>, [f64; 8]) {
-                    let pipes: &[ID3D12PipelineState] = if with_tie { &shared.pipelines } else { &base_pipelines };
-                    let table = if with_tie { tbl_pr } else { tbl_base };
-                    let mut totals_us = Vec::with_capacity(iters);
-                    let mut stage_sum_us = [0.0f64; 8]; // PREP, CLEAR, KEYS, TIE, SCATTER, DOWN, UP, RESOLVE
-
-                    for iter in 0..(warmup + iters) {
-                        // SAFETY: recording timed MVFG compute dispatches and resolving D3D12 timestamp queries.
-                        unsafe {
-                            let dispatch = |list: &ID3D12GraphicsCommandList, pass: usize, c: &Constants, sz: [u32; 2]| {
-                                list.SetPipelineState(&pipes[pass]);
-                                list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
-                                list.SetComputeRootDescriptorTable(1, table);
-                                list.Dispatch(sz[0].div_ceil(8), sz[1].div_ceil(8), 1);
-                                list.ResourceBarrier(std::slice::from_ref(&all_uav));
-                            };
-                            runner.list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
-                            runner.list.SetComputeRootSignature(&shared.root);
-                            let mut c = base_c;
-
-                            // 0..1: PREP
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                            dispatch(&runner.list, PREP, &c, rsz);
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-
-                            // 2..3: CLEAR
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
-                            dispatch(&runner.list, CLEAR, &c, ctx_pr.level_size[0]);
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
-
-                            // 4..5: KEYS
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 4);
-                            dispatch(&runner.list, KEYS, &c, rsz);
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 5);
-
-                            // 6..7: TIE (PASS 8)
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 6);
-                            if with_tie {
-                                dispatch(&runner.list, TIE, &c, rsz);
-                            }
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 7);
-
-                            // 8..9: SCATTER
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 8);
-                            dispatch(&runner.list, SCATTER, &c, rsz);
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 9);
-
-                            // 10..11: DOWN
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 10);
-                            for l in 0..LEVELS {
-                                c.level = l as u32;
-                                dispatch(&runner.list, DOWN, &c, ctx_pr.level_size[l + 1]);
-                            }
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 11);
-
-                            // 12..13: UP
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 12);
-                            for l in (0..LEVELS).rev() {
-                                c.level = l as u32;
-                                dispatch(&runner.list, UP, &c, active_mip_size(rsz, l as u32));
-                            }
-                            c.level = 0;
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 13);
-
-                            // 14..15: RESOLVE
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 14);
-                            dispatch(&runner.list, RESOLVE, &c, osz);
-                            runner.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 15);
-
-                            runner.list.ResolveQueryData(
-                                &query_heap,
-                                D3D12_QUERY_TYPE_TIMESTAMP,
-                                0,
-                                16,
-                                &ts_readback,
-                                0,
-                            );
-                        }
-                        runner.submit_and_wait("timing iter");
-
-                        if iter >= warmup {
-                            let mut mapped = std::ptr::null_mut();
-                            // SAFETY: reading 16 resolved u64 GPU timestamps after fence completion.
-                            let stamps = unsafe {
-                                ts_readback
-                                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 * 8 }), Some(&mut mapped))
-                                    .expect("ts Map");
-                                let s = mapped.cast::<[u64; 16]>().read_unaligned();
-                                ts_readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-                                s
-                            };
-                            let mut frame_total = 0.0f64;
-                            for s in 0..8 {
-                                let dt_us = (stamps[s * 2 + 1].saturating_sub(stamps[s * 2])) as f64 * 1e6 / freq;
-                                stage_sum_us[s] += dt_us;
-                                frame_total += dt_us;
-                            }
-                            totals_us.push(frame_total);
-                        }
-                    }
-
-                    for s in &mut stage_sum_us {
-                        *s /= iters as f64;
-                    }
-                    totals_us.sort_by(|a, b| a.total_cmp(b));
-                    (totals_us, stage_sum_us)
-                };
-
-                const WARMUP: usize = 16;
-                const ITERS: usize = 64;
-                let (base_totals, base_stages) = run_variant(false, ITERS, WARMUP);
-                let (pr_totals, pr_stages) = run_variant(true, ITERS, WARMUP);
-
-                let base_mean: f64 = base_totals.iter().sum::<f64>() / ITERS as f64;
-                let pr_mean: f64 = pr_totals.iter().sum::<f64>() / ITERS as f64;
-                let base_p95 = percentile_us(&base_totals, 0.95);
-                let base_p99 = percentile_us(&base_totals, 0.99);
-                let pr_p95 = percentile_us(&pr_totals, 0.95);
-                let pr_p99 = percentile_us(&pr_totals, 0.99);
-                let extra_vram_kib = (key_buffer_elements(rsz) - base_key_elems) * 4 / 1024;
-                eprintln!(
-                    "[TIMING] Adapter={adapter_name} Case={label} freq={:.2} MHz iters={ITERS} keys_vram_delta=+{extra_vram_kib} KiB ({:.2} MiB)",
-                    freq / 1e6,
-                    extra_vram_kib as f64 / 1024.0
-                );
-                eprintln!(
-                    "[TIMING]   8-pass baseline: mean={:.1} us ({:.3} ms) p95={:.1} us p99={:.1} us | stages(us): PREP={:.1} CLEAR={:.1} KEYS={:.1} TIE={:.1} SCATTER={:.1} DOWN={:.1} UP={:.1} RESOLVE={:.1}",
-                    base_mean,
-                    base_mean / 1000.0,
-                    base_p95,
-                    base_p99,
-                    base_stages[0],
-                    base_stages[1],
-                    base_stages[2],
-                    base_stages[3],
-                    base_stages[4],
-                    base_stages[5],
-                    base_stages[6],
-                    base_stages[7],
-                );
-                eprintln!(
-                    "[TIMING]   9-pass PR #1423: mean={:.1} us ({:.3} ms) p95={:.1} us p99={:.1} us | stages(us): PREP={:.1} CLEAR={:.1} KEYS={:.1} TIE={:.1} SCATTER={:.1} DOWN={:.1} UP={:.1} RESOLVE={:.1}",
-                    pr_mean,
-                    pr_mean / 1000.0,
-                    pr_p95,
-                    pr_p99,
-                    pr_stages[0],
-                    pr_stages[1],
-                    pr_stages[2],
-                    pr_stages[3],
-                    pr_stages[4],
-                    pr_stages[5],
-                    pr_stages[6],
-                    pr_stages[7],
-                );
-                eprintln!(
-                    "[TIMING]   Delta (9-pass - 8-pass): {:+.1} us ({:+.3} ms, {:+.2}%), isolated TIE={:.1} us",
-                    pr_mean - base_mean,
-                    (pr_mean - base_mean) / 1000.0,
-                    ((pr_mean - base_mean) / base_mean) * 100.0,
-                    pr_stages[3],
-                );
-            }
-        }
-
-        /// Executes the real compiled `mvfg.hlsl` passes on hardware D3D12 with Debug Layer + GPU-Based Validation,
-        /// readback verification (unequal A/B render sizes, 256-px tie-break, active pyramid bounds), and
-        /// clean hardware D3D12 timestamp query timing comparing 8-pass baseline vs 9-pass (`TIE`).
+        /// Executes the real compiled `mvfg.hlsl` passes on a hardware D3D12 device with the Debug Layer and
+        /// GPU-Based Validation, with readback checks (unequal A/B render sizes, 256-px tie-break, active
+        /// pyramid bounds).
         pub(super) fn run() {
             if crate::host::on_wine() {
-                eprintln!("skipping native Windows D3D12 GBV + timestamp hardware test under Wine");
+                eprintln!("skipping native Windows D3D12 GBV hardware test under Wine");
                 return;
             }
-            const MODE_ENV: &str = "LARP_MVFG_GPU_TEST_MODE";
-            match std::env::var(MODE_ENV).as_deref() {
-                Ok("gbv") => run_gbv_validation(),
-                Ok("timing") => run_gpu_timing(),
-                _ => {
-                    for mode in ["gbv", "timing"] {
-                        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-                            .args([
-                                "--exact",
-                                "mvfg::tests::mvfg_gpu_executes_all_passes_with_gbv_and_timestamps",
-                                "--ignored",
-                                "--nocapture",
-                                "--test-threads=1",
-                            ])
-                            .env(MODE_ENV, mode)
-                            .output()
-                            .expect("spawn isolated GPU test child process");
-                        let combined = format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&out.stdout),
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                        eprint!("{combined}");
-                        assert!(
-                            out.status.success() && combined.contains("1 passed;"),
-                            "GPU test child mode={mode} failed (status={:?}):\n{combined}",
-                            out.status
-                        );
-                    }
-                }
-            }
+            run_gbv_validation();
         }
     }
 
     #[cfg(windows)]
     #[test]
     #[ignore = "requires a hardware D3D12 adapter and Graphics Tools for GBV"]
-    fn mvfg_gpu_executes_all_passes_with_gbv_and_timestamps() {
+    fn mvfg_gpu_executes_all_passes_with_gbv() {
         gpu_hardware::run();
     }
 }
