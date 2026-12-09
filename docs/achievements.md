@@ -22,8 +22,9 @@ pwsh tools\achievements-pack\make-pack.ps1 -Source <trophy folder> -Out <larp fo
 `-Language` picks the names' language (default `en-US`). The `achievements` folder goes
 beside larp's `bin` folder. Without it, nothing is hooked and nothing changes.
 
-To use your own popup sound, put a `.wav` file in that folder named `sound.wav`. It
-plays instead of the built-in chime.
+The script also copies the popup sound (`tools/achievements-pack/sound.wav`) into the
+folder as `sound.wav`. Replace that file with any `.wav` to use your own sound, or delete
+it to hear the built-in chime.
 
 ## How it works
 

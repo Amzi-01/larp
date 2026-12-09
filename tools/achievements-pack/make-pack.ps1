@@ -64,3 +64,7 @@ foreach ($t in $conf.trophies) {
 $icon0 = Get-ChildItem $Source -Filter 'icon0*.png' | Select-Object -First 1
 if ($icon0) { Convert-Icon $icon0.FullName (Join-Path $Out 'icons\game.rgba') }
 "achievements list: $($conf.trophies.Count) entries ($Language) in $Out"
+
+# The popup sound that ships with the pack (any sound.wav already in -Out is kept).
+$sound = Join-Path $PSScriptRoot 'sound.wav'
+if ((Test-Path $sound) -and -not (Test-Path (Join-Path $Out 'sound.wav'))) { Copy-Item $sound (Join-Path $Out 'sound.wav') }
