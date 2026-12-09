@@ -29,8 +29,12 @@ use larp_loader::callhook::{self, Regs};
 
 use crate::settings::look::{BODY_FACE, Canvas, Font, HEAD_FACE, Rgb, TITLE_FACE};
 
+/// The BLAKE3 of the one executable the award routine's offset and arguments were read from
+/// (Series X build 1.0.2.1). Any other image gets no hook, whatever bytes sit at the offset.
+const BUILD_1_0_2_1: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
 /// The title's award routine (build 1.0.2.1) and its first instructions (push r14, rsi, rdi,
-/// rbp, rbx), checked before the hook is placed.
+/// rbp, rbx), checked as well before the hook is placed.
 const AWARD_ENTRY: usize = 0x03db_9950;
 const AWARD_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
@@ -191,9 +195,17 @@ fn now() -> u64 {
 /// Places the hook on the award routine and starts the worker that keeps the progress and
 /// shows the notices.
 ///
+/// Only the executable whose BLAKE3 is [`BUILD_1_0_2_1`] is hooked: on any other, nothing is
+/// read from the image, no hook is placed and no worker starts.
+///
 /// # Safety
-/// `base` is the mapped title image; no title thread runs yet.
-pub unsafe fn install(base: usize) {
+/// `base` is the mapped title image whose original BLAKE3 is `blake3_hex`; no title thread
+/// runs yet.
+pub unsafe fn install(blake3_hex: &str, base: usize) {
+    if !supported(blake3_hex) {
+        tracing::info!("achievements: not build 1.0.2.1; the award routine is not hooked");
+        return;
+    }
     if !enabled() {
         tracing::debug!("achievements: no achievements folder beside bin; off");
         return;
@@ -207,6 +219,11 @@ pub unsafe fn install(base: usize) {
     *EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(send);
     let _ = std::thread::Builder::new().name("larp-achievements".into()).spawn(move || worker(receive));
     tracing::info!("achievements: watching the game's award routine");
+}
+
+/// Whether `blake3_hex` is the build the award routine was read from (the whole hash).
+fn supported(blake3_hex: &str) -> bool {
+    blake3_hex.trim().eq_ignore_ascii_case(BUILD_1_0_2_1)
 }
 
 /// At the award routine's entry: `r8d` the achievement, `r9d` the percent.
@@ -646,6 +663,70 @@ fn paint_board(w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_build_is_hooked() {
+        assert!(supported(BUILD_1_0_2_1));
+        assert!(supported(&BUILD_1_0_2_1.to_ascii_uppercase()));
+        // Same first 16 digits (what other modules compare), a different executable.
+        assert!(!supported(&format!("{}{}", &BUILD_1_0_2_1[..16], "0".repeat(48))));
+        assert!(!supported(&"0".repeat(64)));
+        assert!(!supported(""));
+        // An unsupported image: install returns before it reads the image (base 0 would
+        // fault), places no hook and starts no worker.
+        // SAFETY: the gate returns before `base` is used.
+        unsafe { install(&"0".repeat(64), 0) };
+        assert!(EVENTS.lock().unwrap().is_none());
+    }
+
+    fn pack_in(dir: PathBuf) -> Pack {
+        let a = |id, grade, progressive| Achievement {
+            id,
+            grade,
+            hidden: false,
+            progressive,
+            name: String::new(),
+            detail: String::new(),
+            icon: Vec::new(),
+        };
+        Pack { list: vec![a(0, 'P', false), a(1, 'B', false), a(2, 'S', true)], side: 128, game_icon: Vec::new(), dir }
+    }
+
+    #[test]
+    fn progress_survives_a_second_award_and_a_restart() {
+        let dir = std::env::temp_dir().join(format!("larp-achievements-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = pack_in(dir.clone());
+
+        // First run: one unlock, then a second award (progress on another).
+        let mut got = load_progress(&p);
+        assert!(got.is_empty());
+        assert_eq!(apply(&p, &mut got, 1, 100), vec![1]);
+        save_progress(&p, &got);
+        assert_eq!(apply(&p, &mut got, 2, 40), Vec::<u32>::new());
+        save_progress(&p, &got);
+        let first_unlock = got[&1].when;
+
+        // Restart: what was saved comes back, and the game's re-awards on a save load
+        // change nothing and unlock nothing twice.
+        let mut got = load_progress(&p);
+        assert_eq!(got[&1].percent, 100);
+        assert_eq!(got[&1].when, first_unlock);
+        assert_eq!(got[&2].percent, 40);
+        assert_eq!(apply(&p, &mut got, 1, 100), Vec::<u32>::new());
+        assert_eq!(apply(&p, &mut got, 2, 20), Vec::<u32>::new());
+        assert_eq!(got[&2].percent, 40);
+
+        // Finishing the last one unlocks it and then the platinum, and that is kept too.
+        assert_eq!(apply(&p, &mut got, 2, 100), vec![2, 0]);
+        save_progress(&p, &got);
+        let got = load_progress(&p);
+        assert!([0, 1, 2].iter().all(|id| got[id].percent == 100));
+        assert!(!dir.join("progress.txt.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn grades_ignore_case_and_length() {
         for (field, want) in [("P", 'P'), ("p", 'P'), ("platinum", 'P'), ("silver", 'S'), (" G", 'G'), ("", 'B')] {
